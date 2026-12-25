@@ -1,6 +1,8 @@
 #!/bin/python3
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from shlex import split as shlex_split
 
 HELP_MSG = """Usage: compare_stdout [arguments] [flags]
 Run two programs with same input and compare stdout
@@ -19,7 +21,7 @@ Flags:
 --ask / -a - Ask for missing arguments in stdin
 --cases <number> / -c <number> - Specify number of test cases
 --manual / -m - Ask for testcases on stdin instead of providing testcase generator
---timeout / -t - Timeout for single command1 and command2 execution
+--timeout / -t - Timeout for single command1 and command2 execution in seconds (default: 10)
 
 Exit code:
 0 - success, all tests passed
@@ -50,6 +52,7 @@ def exit_err(*messages: str | int | list | tuple | bool, prefix: str = "\n"):
 cmd1: str = ""
 cmd2: str = ""
 testcase_cmd: str = ""
+timeout_sec: int = 10
 
 test_c: int = 1000
 manual_input_cases: bool = False
@@ -58,11 +61,11 @@ ask_for_missing_arguments: bool = False
 
 def parse_flag_arguments(argv: list[str], flag_pos: int, arg_types: list[type]) -> list:
     values = []
+    if flag_pos + len(arg_types) >= len(argv):
+        exit_err(
+            f"Error: flag `{argv[flag_pos]}` takes {len(arg_types)} arguments, got {len(argv) - flag_pos - 1}.\n"
+        )
     for argi in range(len(arg_types)):
-        if flag_pos + argi >= len(argv):
-            exit_err(
-                f"Error: flag `{argv[flag_pos]}` takes {len(arg_types)} arguments, got {len(arg_types) - flag_pos - 1}.\n"
-            )
         try:
             arg_value = arg_types[argi](argv[flag_pos + argi + 1])
             values.append(arg_value)
@@ -112,37 +115,20 @@ for argi in range(1, len(sys.argv)):
             ask_for_missing_arguments = True
         case "-a":
             ask_for_missing_arguments = True
+        case "--timeout":
+            timeout_sec = parse_flag_arguments(sys.argv, argi, [int])[0]
+            skip = 1
+        case "-t":
+            timeout_sec = parse_flag_arguments(sys.argv, argi, [int])[0]
+            skip = 1
         case _:
             if sys.argv[argi].startswith("-"):
                 exit_err(f"Unknown flag: `{sys.argv[argi]}`")
             else:
                 load_argument(sys.argv[argi])
 
-# if len(sys.argv) > 4:
-#     print(f"Too many arguments ({len(sys.argv)})")
-#     sys.exit(1)
-# if len(sys.argv) == 4:
-#     cmd1 = sys.argv[1]
-#     cmd2 = sys.argv[2]
-#     testcase_cmd = sys.argv[3]
-# elif len(sys.argv) == 3:
-#     cmd1 = sys.argv[1]
-#     cmd2 = sys.argv[2]
-#     testcase_data = ""
-#     i = input("Enter testcase data, end with empty line:\n")
-#     while i:
-#         testcase_data += i + "\n"
-#         i = input("")
-#     result = compare_results(testcase_data)
-#     if result:
-#         print("Stdout of both programs matches.")
-#     else:
-#         print("Stdout of programs doesn't match.")
-#     sys.exit()
-# else:
-#     cmd1 = input("Enter program 1 command: ")  #'python 3_bruteforce.py'
-#     cmd2 = input("Enter program 2 command: ")  # "python ul3.py"
-#     testcase_cmd = input("Enter testcase program command: ")  # "python testcase.py"
+if test_c <= 0:
+    exit_err("Testcase count must be larger than 0")
 
 if cmd1 == "":
     if ask_for_missing_arguments:
@@ -163,31 +149,69 @@ if testcase_cmd == "" and not manual_input_cases:
         exit_err("Error: Missing positional argument testcase_cmd.")
 
 
-def compare_results(stdin: str, cmd1: str, cmd2: str):
-    p1 = subprocess.run(
-        cmd1.split(), input=stdin, capture_output=True, text=True, check=False
-    )
-    p2 = subprocess.run(
-        cmd2.split(), input=stdin, capture_output=True, text=True, check=False
-    )
+def compare_results(stdin: str, cmd1: str, cmd2: str, timeout_sec: int):
+    def execute_program(
+        cmd: str, stdin: str, timeout_sec: int
+    ) -> tuple[subprocess.CompletedProcess[str] | None, str]:
+        try:
+            return subprocess.run(
+                shlex_split(cmd),
+                input=stdin,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=timeout_sec,
+            ), "Success"
+        except TimeoutError:
+            return None, "Timeout"
+        except Exception as e:
+            return None, str(e)
 
-    if p1.returncode:
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        future1 = executor.submit(execute_program, cmd1, stdin, timeout_sec)
+        future2 = executor.submit(execute_program, cmd2, stdin, timeout_sec)
+        p1, p1_message = future1.result()
+        p2, p2_message = future2.result()
+
+    terminate = False
+    if p1 and p1.returncode:
         print(
-            f"Error in program {cmd1}, returncode: {p1.returncode}, stdin:\n{stdin}\n\nstderr: {p1.stderr}"
+            f"Error in command `{cmd1}`, returncode: {p1.returncode}, stdin:\n{stdin}\n\nstderr: {p1.stderr}"
         )
-        return False
-    if p2.returncode:
+        terminate = True
+    elif not p1:
+        print(f"Error while executing command `{cmd1}`: {p1_message}")
+        terminate = True
+
+    if p2 and p2.returncode:
         print(
-            f"Error in program {cmd2}, returncode: {p2.returncode}, stdin:\n{stdin}\n\nstderr: {p2.stderr}"
+            f"Error in command `{cmd2}`, returncode: {p2.returncode}, stdin:\n{stdin}\n\nstderr: {p2.stderr}"
         )
+        terminate = True
+    elif not p2:
+        print(f"Error while executing command `{cmd2}`: {p2_message}")
+        terminate = True
+
+    if terminate:
         return False
 
-    if p1.stdout != p2.stdout:
+    if p1 and p2 and p1.stdout != p2.stdout:
         print(f"stdout diff! stdin:\n{stdin}\n")
         print(f"-----------------\nCommand {cmd1} stdout:\n{p1.stdout}\n")
         print(f"-----------------\nCommand {cmd2} stdout:\n{p2.stdout}\n")
         return False
     return True
+
+
+def mk_testcase(testcase_cmd: str):
+    p = subprocess.run(
+        shlex_split(testcase_cmd), capture_output=True, text=True, check=False
+    )
+    if p.returncode:
+        exit_err(
+            f"Error: Testcase generator exited with non-0 return code: {p.returncode}, stderr:\n{p.stderr}"
+        )
+    return p.stdout
 
 
 test_cases = []
@@ -201,18 +225,6 @@ if manual_input_cases:
             test_cases[-1] += inp + "\n"
             inp = input()
 
-
-def mk_testcase(testcase_cmd: str):
-    p = subprocess.run(
-        testcase_cmd.split(), capture_output=True, text=True, check=False
-    )
-    if p.returncode:
-        exit_err(
-            f"Error: Testcase generator exited with non-0 return code: {p.returncode}, stderr:\n{p.stderr}"
-        )
-    return p.stdout
-
-
 for i in range(test_c):
     print(f"--- TEST {i} ---\nGenerating testcase...")
     if manual_input_cases:
@@ -220,7 +232,7 @@ for i in range(test_c):
     else:
         inp = mk_testcase(testcase_cmd)
     print(f"Testcase generated: {inp}")
-    res = compare_results(inp, cmd1, cmd2)
+    res = compare_results(inp, cmd1, cmd2, timeout_sec)
     if not res:
-        break
+        sys.exit(2)
     print(f"Test {i} passed...")
